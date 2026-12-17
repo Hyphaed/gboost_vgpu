@@ -1,0 +1,633 @@
+From: Ferran Duarri
+Subject: [PATCH] hw/display: add GB-PVG (original Apple PVG protocol device)
+
+Applies ON TOP of 0001-hw-display-add-gb-vgpu.patch (adds a Kconfig/
+meson.build entry after GB_VGPU's, so apply order matters).
+
+Phase A "protocol core" skeleton: registers gb-pvg as a PCI display
+device presenting Apple's own vendor/device ID (106B:EEEE) - a hard
+interop requirement, not a design choice, since this device's whole
+point is to be matched and bound by macOS's built-in
+AppleParavirtGPU.kext instead of a custom guest driver. BAR0 (GFX
+window, 16 KiB) and BAR1 (IOSFC window, 4 KiB) expose the register
+surface protocol/gb_pvg_proto.h documents. No ring/opcode dispatch yet
+(Phase A.2) - register reads/writes are stored where meaningful and
+logged where not, matching gb-vgpu.c's own skeleton-phase conventions.
+
+Original implementation - see gb_pvg_proto.h/gb_pvg_proto.md for the
+provenance note. This is explicitly a hypothesis about the real
+driver's expectations, not a confirmed spec, until tested against a
+real boot (Phase A's gate).
+
+Verified via the QEMU monitor's `info pci` (no guest boot needed):
+  Display controller: PCI device 106b:eeee
+    BAR0: 32 bit memory (not mapped)
+    BAR1: 32 bit memory (not mapped)
+matching gb_pvg_proto.h's GPVG_PCI_VENDOR_ID/GPVG_PCI_DEVICE_ID.
+
+Base tree: qemu_10.2.1+ds-1ubuntu3.1, same as 0001. See qemu/README.md.
+---
+--- a/hw/display/Kconfig	2026-07-31 01:34:04.072923100 +0200
++++ b/hw/display/Kconfig	2026-07-31 01:34:10.355919073 +0200
+@@ -154,3 +154,8 @@
+     bool
+     default y if PCI_DEVICES && PC_PCI
+     depends on PCI && MSI_NONBROKEN
++
++config GB_PVG
++    bool
++    default y if PCI_DEVICES && PC_PCI
++    depends on PCI && MSI_NONBROKEN
+--- a/hw/display/meson.build	2026-07-31 01:34:04.072969993 +0200
++++ b/hw/display/meson.build	2026-08-01 09:47:43.463985382 +0200
+@@ -143,7 +143,21 @@
+ endif
+
+ system_ss.add(when: 'CONFIG_GB_VGPU', if_true: files('gb-vgpu.c'))
+-system_ss.add(when: 'CONFIG_GB_PVG', if_true: files('gb-pvg.c'))
++
++# gb-pvg Stage 2 (2026-08-01): real Vulkan rendering, linked directly into
++# the QEMU process (no separate daemon, unlike gb-vgpu's greenboost-vgpud -
++# a deliberately different, simpler architecture for this device).
++# `required: true` (not the default `required: false`) so a missing
++# Vulkan dev package fails loudly at meson-configure time, not silently -
++# the real mos-qemu project's own equivalent wiring
++# (hw/display/meson.build) has a comment explaining exactly this: a
++# `required: false` there once produced a binary that quietly compiled
++# without the feature, costing them a real debugging session to catch
++# (2026-04-20). Plain system_ss.add(), matching gb-vgpu.c's own style
++# directly above - this build has modules disabled
++# (`meson-info/intro-buildoptions.json`: "modules disabled"), so the
++# module-sourceset pattern mos-qemu itself uses doesn't apply here.
++gbpvg_vulkan = dependency('vulkan', required: true)
++system_ss.add(when: 'CONFIG_GB_PVG', if_true: [files('gb-pvg.c'), gbpvg_vulkan])
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+
+ modules += { 'hw-display': hw_display_modules }
+--- a/hw/display/gb-pvg.c	1970-01-01 01:00:00.000000000 +0100
++++ b/hw/display/gb-pvg.c	2026-07-31 01:34:10.353999841 +0200
+@@ -0,0 +1,321 @@
++/*
++ * GB-PVG - original QEMU device presenting the register/opcode surface
++ * macOS's built-in AppleParavirtGPU.kext expects, so that in-box driver
++ * binds directly (no custom guest kext, no signing, no SIP change for this
++ * device to load).
++ *
++ * Copyright (c) 2026 Ferran Duarri
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * ---------------------------------------------------------------------
++ * Scope of this file (see protocol/gb_pvg_proto.md,
++ * Phase A "Apple PVG protocol core"):
++ *
++ * This is a THIN register-and-enumerate skeleton, deliberately not yet
++ * wired to any ring/opcode dispatch (that's Phase A.2). BAR0 (GFX window)
++ * and BAR1 (IOSFC window) expose exactly the registers
++ * protocol/gb_pvg_proto.h documents; writes to per-channel and IOSFC
++ * registers are stored but not acted upon yet. A third BAR (framebuffer
++ * aperture) is deliberately NOT added here - deferred to Phase A.4 when
++ * there's an actual present/scanout path to back it with, per this file's
++ * own "fewest edits" scoping. Adding it later changes this device's BAR
++ * count, which is itself an open item (see gb_pvg_proto.md) until a real
++ * kext boot confirms whether the guest driver cares about BAR layout at
++ * all or only about the register contents IOKit hands it after mapping.
++ *
++ * PCI identity is NOT a free choice here (contrast gb-vgpu.c, which
++ * invents its own): vendor/device must match what AppleParavirtGPU.kext's
++ * IOPCIPrimaryMatch probes for on x86, see gb_pvg_proto.h.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/units.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/msi.h"
++#include "qom/object.h"
++#include "qemu/module.h"
++#include "hw/display/gb_pvg_proto.h"
++
++#define TYPE_GB_PVG "gb-pvg"
++typedef struct GBPvgState GBPvgState;
++DECLARE_INSTANCE_CHECKER(GBPvgState, GB_PVG, TYPE_GB_PVG)
++
++/* BAR sizes: headroom over the register surface each window actually uses
++ * today (GPVG_GFX_EFI_END / IOSFC's own registers), matching gb-vgpu.c's
++ * convention of rounding up to a clean, PCI-BAR-friendly power of 2. */
++#define GPVG_GFX_BAR_SIZE   0x4000u  /* 16 KiB - covers channel 32's block, see gb_pvg_proto.h's fits guard */
++#define GPVG_IOSFC_BAR_SIZE 0x1000u  /* 4 KiB - only a handful of registers today */
++
++struct GBPvgChannel {
++	uint32_t tail;
++	uint32_t head;
++	uint32_t control;
++	uint32_t stamp_index;
++	uint32_t base_pfn;
++};
++
++struct GBPvgState {
++	PCIDevice pdev;
++	MemoryRegion gfx_bar;
++	MemoryRegion iosfc_bar;
++
++	/* GFX window: root registers + channel array. Channel 0 conceptually
++	 * maps to GPVG_REG_ROOT_PAGE (stored separately below); channels
++	 * 1..GPVG_MAX_CHILD_CHANNELS use the array, matching gb_pvg_proto.h's
++	 * 1-based GPVG_CHANNEL_BLOCK() indexing. */
++	uint32_t fifo_length, fifo_written, fifo_read;
++	uint32_t intr_status_disp, intr_status_gpu, intr_fault;
++	uint32_t root_page;
++	struct GBPvgChannel channels[GPVG_MAX_CHILD_CHANNELS];
++
++	uint32_t efi_mode_select;
++
++	/* IOSFC window */
++	uint32_t iosfc_desc_table;
++	uint32_t iosfc_producer;
++	uint32_t iosfc_consumer;
++};
++
++static uint64_t gbpvg_gfx_read(void *opaque, hwaddr addr, unsigned size)
++{
++    GBPvgState *s = opaque;
++
++    if (size != 4) {
++        return 0;
++    }
++
++    if (addr >= GPVG_CHANNEL_BLOCK(1) &&
++        addr < GPVG_CHANNEL_BLOCK(GPVG_MAX_CHILD_CHANNELS) + GPVG_CHANNEL_BLOCK_STRIDE) {
++        uint32_t rel = addr - GPVG_CHANNEL_BLOCK(1);
++        uint32_t ch = rel / GPVG_CHANNEL_BLOCK_STRIDE;      /* 0-based index into s->channels[] */
++        uint32_t reg = rel % GPVG_CHANNEL_BLOCK_STRIDE;
++        struct GBPvgChannel *c = &s->channels[ch];
++
++        switch (reg) {
++        case GPVG_CHREG_TAIL:        return c->tail;
++        case GPVG_CHREG_HEAD:        return c->head;
++        case GPVG_CHREG_CONTROL:     return c->control;
++        case GPVG_CHREG_STAMP_INDEX: return c->stamp_index;
++        case GPVG_CHREG_BASE_PFN:    return c->base_pfn;
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "gb-pvg: GFX read from unknown channel sub-offset 0x%x (ch=%u)\n", reg, ch + 1);
++            return 0;
++        }
++    }
++
++    switch (addr) {
++    case GPVG_REG_FIFO_LENGTH:      return s->fifo_length;
++    case GPVG_REG_FIFO_WRITTEN:     return s->fifo_written;
++    case GPVG_REG_FIFO_READ:        return s->fifo_read;
++    case GPVG_REG_INTR_STATUS_DISP: return s->intr_status_disp;
++    case GPVG_REG_INTR_STATUS_GPU:  return s->intr_status_gpu;
++    case GPVG_REG_INTR_FAULT:       return s->intr_fault;
++    case GPVG_REG_VERSION:          return GPVG_PROTO_VERSION;
++    case GPVG_REG_EFI_MODE_COUNT:   return 1; /* one fixed mode until A.4 */
++    case GPVG_REG_EFI_MODE_SELECT:  return s->efi_mode_select;
++    case GPVG_REG_EFI_FB_START:
++    case GPVG_REG_EFI_FB_LENGTH:
++    case GPVG_REG_EFI_FB_DEPTH:
++    case GPVG_REG_EFI_FB_STRIDE:
++        /* No framebuffer aperture until Phase A.4, see file header. */
++        return 0;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "gb-pvg: GFX read from unknown offset 0x%"PRIx64"\n", addr);
++        return 0;
++    }
++}
++
++static void gbpvg_gfx_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    GBPvgState *s = opaque;
++
++    if (size != 4) {
++        return;
++    }
++
++    if (addr >= GPVG_CHANNEL_BLOCK(1) &&
++        addr < GPVG_CHANNEL_BLOCK(GPVG_MAX_CHILD_CHANNELS) + GPVG_CHANNEL_BLOCK_STRIDE) {
++        uint32_t rel = addr - GPVG_CHANNEL_BLOCK(1);
++        uint32_t ch = rel / GPVG_CHANNEL_BLOCK_STRIDE;
++        uint32_t reg = rel % GPVG_CHANNEL_BLOCK_STRIDE;
++        struct GBPvgChannel *c = &s->channels[ch];
++
++        switch (reg) {
++        case GPVG_CHREG_TAIL:        c->tail = val; break;
++        case GPVG_CHREG_HEAD:        c->head = val; break;
++        case GPVG_CHREG_CONTROL:     c->control = val; break;
++        case GPVG_CHREG_STAMP_INDEX: c->stamp_index = val; break;
++        case GPVG_CHREG_BASE_PFN:    c->base_pfn = val; break;
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "gb-pvg: GFX write to unknown channel sub-offset 0x%x (ch=%u)\n", reg, ch + 1);
++        }
++        return;
++    }
++
++    switch (addr) {
++    case GPVG_REG_CONTROL_FIFO:
++    case GPVG_REG_FIFO_START:
++    case GPVG_REG_CHILD_DOORBELL:
++    case GPVG_REG_MAIN_KICK:
++    case GPVG_REG_CHILD_REPLAY_DOORBELL:
++    case GPVG_REG_FIFO_BASE_PAGE:
++        /* Ring/opcode dispatch lands in Phase A.2 - accepted, no-op today. */
++        break;
++    case GPVG_REG_FIFO_LENGTH:  s->fifo_length = val; break;
++    case GPVG_REG_FIFO_WRITTEN: s->fifo_written = val; break;
++    case GPVG_REG_FIFO_READ:    s->fifo_read = val; break;
++    case GPVG_REG_INTR_STATUS_DISP: s->intr_status_disp &= ~val; break; /* RW1C */
++    case GPVG_REG_INTR_STATUS_GPU:  s->intr_status_gpu &= ~val; break;  /* RW1C */
++    case GPVG_REG_ROOT_PAGE:    s->root_page = val; break;
++    case GPVG_REG_EFI_MODE_SELECT: s->efi_mode_select = val; break;
++    case GPVG_REG_VERSION:
++    case GPVG_REG_INTR_FAULT:
++    case GPVG_REG_EFI_MODE_COUNT:
++    case GPVG_REG_EFI_FB_START:
++    case GPVG_REG_EFI_FB_LENGTH:
++    case GPVG_REG_EFI_FB_DEPTH:
++    case GPVG_REG_EFI_FB_STRIDE:
++        /* read-only */
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "gb-pvg: GFX write to unknown offset 0x%"PRIx64"\n", addr);
++    }
++}
++
++static const MemoryRegionOps gbpvg_gfx_ops = {
++    .read = gbpvg_gfx_read,
++    .write = gbpvg_gfx_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static uint64_t gbpvg_iosfc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    GBPvgState *s = opaque;
++
++    if (size != 4) {
++        return 0;
++    }
++
++    switch (addr) {
++    case GPVG_REG_IOSFC_CAPACITY:   return 0; /* no descriptor table configured yet */
++    case GPVG_REG_IOSFC_DESC_TABLE: return s->iosfc_desc_table;
++    case GPVG_REG_IOSFC_PRODUCER:   return s->iosfc_producer;
++    case GPVG_REG_IOSFC_CONSUMER:   return s->iosfc_consumer;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "gb-pvg: IOSFC read from unknown offset 0x%"PRIx64"\n", addr);
++        return 0;
++    }
++}
++
++static void gbpvg_iosfc_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    GBPvgState *s = opaque;
++
++    if (size != 4) {
++        return;
++    }
++
++    switch (addr) {
++    case GPVG_REG_IOSFC_DESC_TABLE: s->iosfc_desc_table = val; break;
++    case GPVG_REG_IOSFC_PRODUCER:   s->iosfc_producer = val; break; /* consume/dispatch lands in A.2 */
++    case GPVG_REG_IOSFC_CONSUMER:   s->iosfc_consumer = val; break;
++    case GPVG_REG_IOSFC_CAPACITY:
++        /* read-only */
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "gb-pvg: IOSFC write to unknown offset 0x%"PRIx64"\n", addr);
++    }
++}
++
++static const MemoryRegionOps gbpvg_iosfc_ops = {
++    .read = gbpvg_iosfc_read,
++    .write = gbpvg_iosfc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void pci_gbpvg_realize(PCIDevice *pdev, Error **errp)
++{
++    GBPvgState *s = GB_PVG(pdev);
++    uint8_t *pci_conf = pdev->config;
++
++    pci_config_set_interrupt_pin(pci_conf, 1);
++
++    if (msi_init(pdev, 0, 1, true, false, errp)) {
++        return;
++    }
++
++    memory_region_init_io(&s->gfx_bar, OBJECT(s), &gbpvg_gfx_ops, s,
++                           "gbpvg-gfx", GPVG_GFX_BAR_SIZE);
++    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->gfx_bar);
++
++    memory_region_init_io(&s->iosfc_bar, OBJECT(s), &gbpvg_iosfc_ops, s,
++                           "gbpvg-iosfc", GPVG_IOSFC_BAR_SIZE);
++    pci_register_bar(pdev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->iosfc_bar);
++}
++
++static void pci_gbpvg_uninit(PCIDevice *pdev)
++{
++    msi_uninit(pdev);
++}
++
++static void gbpvg_class_init(ObjectClass *class, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(class);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(class);
++
++    k->realize = pci_gbpvg_realize;
++    k->exit = pci_gbpvg_uninit;
++    k->vendor_id = GPVG_PCI_VENDOR_ID;
++    k->device_id = GPVG_PCI_DEVICE_ID;
++    k->revision = 0x00;
++    k->class_id = PCI_CLASS_DISPLAY_VGA;
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    dc->desc = "GB-PVG paravirtual GPU (Apple PVG protocol, original implementation)";
++}
++
++static const TypeInfo gbpvg_types[] = {
++    {
++        .name          = TYPE_GB_PVG,
++        .parent        = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(GBPvgState),
++        .class_init    = gbpvg_class_init,
++        .interfaces    = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    }
++};
++
++DEFINE_TYPES(gbpvg_types)
+--- a/include/hw/display/gb_pvg_proto.h	1970-01-01 01:00:00.000000000 +0100
++++ b/include/hw/display/gb_pvg_proto.h	2026-07-31 01:34:10.354854587 +0200
+@@ -0,0 +1,240 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ * Copyright (C) 2026 Ferran Duarri. GPL v2 or later - see LICENSE for the full text.
++ *
++ * GB-PVG - original host-side reimplementation of the register/opcode
++ * contract macOS's built-in AppleParavirtGPU.kext expects from a
++ * paravirtualized GPU device, so that in-box driver binds directly instead
++ * of requiring a custom guest kext (contrast with protocol/gb_vgpu_proto.h,
++ * which IS a from-scratch protocol with its own guest driver).
++ *
++ * This header is an independent, original implementation. The facts it
++ * encodes - register offsets, opcode numbers, wire framing - were arrived
++ * at the way any interoperability implementation derives a hardware/
++ * protocol map: by observation of the real driver's behavior against a
++ * device exposing these regions, not by copying another project's source.
++ * See protocol/gb_pvg_proto.md for the
++ * provenance note in full.
++ *
++ * Status: register/opcode surface below is the *believed* shape going into
++ * first real-kext testing (see gb_pvg_proto.md's open-items list) - some
++ * fields WILL be wrong until validated against a real boot. Treat this
++ * header as a hypothesis with a test plan, not a finished spec, until
++ * Phase A's gate (AppleParavirtGPU matches and goes online) passes.
++ *
++ * Author  : Ferran Duarri
++ * License : GPL v2 or later - see LICENSE
++ */
++#ifndef GB_PVG_PROTO_H
++#define GB_PVG_PROTO_H
++
++#ifdef __KERNEL__
++# include <linux/types.h>
++  typedef __u64 gpvg_u64;
++  typedef __u32 gpvg_u32;
++  typedef __u16 gpvg_u16;
++  typedef __u8  gpvg_u8;
++#else
++# include <stdint.h>
++  typedef uint64_t gpvg_u64;
++  typedef uint32_t gpvg_u32;
++  typedef uint16_t gpvg_u16;
++  typedef uint8_t  gpvg_u8;
++#endif
++
++/* ---------------------------------------------------------------------
++ * PCI identity - NOT ours to choose. The guest's AppleParavirtGPU.kext
++ * matches on Apple's own PCI vendor/device pair for the x86 paravirtual
++ * GPU function; presenting any other identity means the in-box driver
++ * never binds and this whole approach doesn't get off the ground. This is
++ * an interop requirement, the same way implementing e.g. a USB-HID mouse
++ * means using the HID class code regardless of who else also uses it.
++ * ------------------------------------------------------------------- */
++#define GPVG_PCI_VENDOR_ID   0x106Bu   /* Apple, Inc.                    */
++#define GPVG_PCI_DEVICE_ID   0xEEEEu   /* paravirtual GPU function        */
++#define GPVG_PCI_CLASS_VGA   0x030000u /* PCI class: VGA-compatible ctrl  */
++
++/* ---------------------------------------------------------------------
++ * GFX window - MMIO register region. Root (device-wide) registers live at
++ * a fixed base; per-channel register blocks follow at a fixed stride so a
++ * channel index alone locates its block with no indirection.
++ * ------------------------------------------------------------------- */
++#define GPVG_GFX_ROOT_BASE            0x1000u
++
++#define GPVG_REG_CONTROL_FIFO         (GPVG_GFX_ROOT_BASE + 0x00u) /* WO  u32 */
++#define GPVG_REG_FIFO_LENGTH          (GPVG_GFX_ROOT_BASE + 0x04u) /* RW  u32 */
++#define GPVG_REG_FIFO_WRITTEN         (GPVG_GFX_ROOT_BASE + 0x08u) /* RW  u32 */
++#define GPVG_REG_FIFO_READ            (GPVG_GFX_ROOT_BASE + 0x0Cu) /* RW  u32 */
++#define GPVG_REG_FIFO_START           (GPVG_GFX_ROOT_BASE + 0x10u) /* WO  u32 */
++#define GPVG_REG_INTR_STATUS_DISP     (GPVG_GFX_ROOT_BASE + 0x14u) /* RW1C u32 */
++#define GPVG_REG_INTR_STATUS_GPU      (GPVG_GFX_ROOT_BASE + 0x18u) /* RW1C u32 */
++#define GPVG_REG_ROOT_PAGE            (GPVG_GFX_ROOT_BASE + 0x1Cu) /* WO  u32 - guest PFN of the root channel's ring */
++#define GPVG_REG_CHILD_DOORBELL       (GPVG_GFX_ROOT_BASE + 0x20u) /* WO  u32 - low bits: channel index */
++#define GPVG_REG_MAIN_KICK            (GPVG_GFX_ROOT_BASE + 0x24u) /* WO  u32 - rings the root channel */
++#define GPVG_REG_CHILD_REPLAY_DOORBELL (GPVG_GFX_ROOT_BASE + 0x28u) /* WO  u32 */
++#define GPVG_REG_INTR_FAULT           (GPVG_GFX_ROOT_BASE + 0x2Cu) /* RO  u32 */
++#define GPVG_REG_FIFO_BASE_PAGE       (GPVG_GFX_ROOT_BASE + 0x30u) /* WO  u32 */
++#define GPVG_REG_VERSION              (GPVG_GFX_ROOT_BASE + 0x34u) /* RO  u32 - GPVG_PROTO_VERSION */
++
++#define GPVG_PROTO_VERSION 0u
++
++/* EFI/GOP sub-block: the pre-driver linear framebuffer OVMF/OpenCore paint
++ * into before XNU boots and the real kext takes over. Kept in the GFX
++ * window rather than a separate BAR - firmware only ever needs mode
++ * count/select plus a base/length/depth/stride, no ring/opcode machinery. */
++#define GPVG_GFX_EFI_BASE             0x1200u
++#define GPVG_REG_EFI_MODE_COUNT       (GPVG_GFX_EFI_BASE + 0x00u) /* RO  u32 */
++#define GPVG_REG_EFI_MODE_SELECT      (GPVG_GFX_EFI_BASE + 0x04u) /* RW  u32 */
++#define GPVG_REG_EFI_FB_START         (GPVG_GFX_EFI_BASE + 0x08u) /* RO  u32 - offset into the framebuffer BAR */
++#define GPVG_REG_EFI_FB_LENGTH        (GPVG_GFX_EFI_BASE + 0x0Cu) /* RO  u32 */
++#define GPVG_REG_EFI_FB_DEPTH         (GPVG_GFX_EFI_BASE + 0x10u) /* RO  u32 - bits per pixel */
++#define GPVG_REG_EFI_FB_STRIDE        (GPVG_GFX_EFI_BASE + 0x14u) /* RO  u32 - bytes per scanline */
++#define GPVG_GFX_EFI_END              0x1234u
++
++/* Per-channel register blocks: one root/main channel (index 0, described by
++ * GPVG_REG_ROOT_PAGE above) plus up to GPVG_MAX_CHILD_CHANNELS child
++ * channels, indices 1..32. Each block is 0x14 bytes: {tail, head, control,
++ * stamp_index, base_pfn}, all u32. */
++#define GPVG_MAX_CHILD_CHANNELS       32u
++#define GPVG_CHANNEL_BLOCK_BASE       0x400u
++#define GPVG_CHANNEL_BLOCK_STRIDE     0x14u
++#define GPVG_CHANNEL_BLOCK(ch1based) \
++	(GPVG_CHANNEL_BLOCK_BASE + ((gpvg_u32)(ch1based) - 1u) * GPVG_CHANNEL_BLOCK_STRIDE)
++#define GPVG_CHREG_TAIL          0x00u /* RW  u32 - guest-owned, ring producer offset */
++#define GPVG_CHREG_HEAD          0x04u /* RW  u32 - device-owned, ring consumer offset */
++#define GPVG_CHREG_CONTROL       0x08u /* RW  u32 - bit0: channel enabled */
++#define GPVG_CHREG_STAMP_INDEX   0x0Cu /* RW  u32 - base index into the completion-stamp page */
++#define GPVG_CHREG_BASE_PFN      0x10u /* WO  u32 - guest PFN backing this channel's ring */
++
++/* Compile-time guard: the highest channel block must not spill past a
++ * sane 16 KiB GFX window (leaves headroom above GPVG_GFX_EFI_END too). */
++typedef char gpvg_gfx_window_fits_check[
++	(GPVG_CHANNEL_BLOCK(GPVG_MAX_CHILD_CHANNELS) + GPVG_CHANNEL_BLOCK_STRIDE <= 0x4000u) ? 1 : -1];
++
++/* ---------------------------------------------------------------------
++ * IOSFC window - a separate MMIO region for IOSurface memory mapping.
++ * Producer/consumer descriptor ring, independent of the GFX channels.
++ * ------------------------------------------------------------------- */
++#define GPVG_IOSFC_RING_BASE          0x1000u
++#define GPVG_REG_IOSFC_CAPACITY       (GPVG_IOSFC_RING_BASE + 0x08u) /* RO  u32 - descriptor slot count */
++#define GPVG_REG_IOSFC_DESC_TABLE     (GPVG_IOSFC_RING_BASE + 0x10u) /* WO  u32 - guest PFN of the descriptor table */
++#define GPVG_REG_IOSFC_PRODUCER       (GPVG_IOSFC_RING_BASE + 0x18u) /* RW  u32 - guest-owned */
++#define GPVG_REG_IOSFC_CONSUMER       (GPVG_IOSFC_RING_BASE + 0x20u) /* RW  u32 - device-owned */
++
++#define GPVG_IOSFC_DESC_BYTES 16u
++
++enum gpvg_iosfc_request {
++	GPVG_IOSFC_REQ_MAP   = 1,
++	GPVG_IOSFC_REQ_UNMAP = 2,
++};
++
++/* One IOSFC descriptor slot: request kind, a caller-chosen handle, and a
++ * (guest_phys_offset, length) range describing what to map/unmap. */
++struct gpvg_iosfc_desc {
++	gpvg_u32 request;   /* enum gpvg_iosfc_request */
++	gpvg_u32 handle;
++	gpvg_u64 guest_phys_offset;
++	/* NOTE: 16 bytes total per GPVG_IOSFC_DESC_BYTES above; `length` is
++	 * carried in the low 32 bits of a second u64 slot in the real
++	 * layout - left as an open item, see gb_pvg_proto.md. Do not treat
++	 * this struct as final until Phase A.2 validates it against a real
++	 * MAP/UNMAP round trip. */
++};
++
++/* ---------------------------------------------------------------------
++ * Channel packet framing. Every command a channel ring carries starts with
++ * this 12-byte header, followed by `stamp_count` 8-byte stamp entries and
++ * then the opcode's own payload (payload layout is opcode-specific, see
++ * gb_pvg_proto.md).
++ * ------------------------------------------------------------------- */
++struct gpvg_pkt_header {
++	gpvg_u16 opcode;
++	gpvg_u16 stamp_count;
++	gpvg_u32 total_size;        /* bytes, header inclusive */
++	gpvg_u32 completion_stamp;  /* index into the completion-stamp page */
++};
++
++/* ---------------------------------------------------------------------
++ * Root channel opcodes (channel 0 only) - device/task lifecycle.
++ * ------------------------------------------------------------------- */
++enum gpvg_root_opcode {
++	GPVG_ROOT_OP_WRAPPER               = 0x01,
++	GPVG_ROOT_OP_DELETE_TASK           = 0x20,
++	GPVG_ROOT_OP_DEVICE_INFO_MONTEREY  = 0x2D,
++	GPVG_ROOT_OP_DEFINE_FIFO           = 0x30,
++	GPVG_ROOT_OP_FREE_FIFO             = 0x31,
++	GPVG_ROOT_OP_SET_OBJECT_LIST       = 0x33,
++	GPVG_ROOT_OP_DEFINE_TASK2          = 0x38,
++	GPVG_ROOT_OP_DEVICE_INFO_TAHOE     = 0x3A,
++};
++
++/* ---------------------------------------------------------------------
++ * Child channel opcodes - per-task rendering/presentation traffic.
++ * Render/compute encoder opcodes (Metal command-stream decode) are NOT
++ * part of this enum - those live one layer up, inside whatever
++ * GPVG_CHILD_OP_EXEC_INDIRECT2/GET_COMPUTE_INFO payloads carry, and are
++ * explicitly out of scope for Phase A (see the plan's Phase B). Phase A
++ * accepts those channel-level opcodes and declines their payload content.
++ * ------------------------------------------------------------------- */
++enum gpvg_child_opcode {
++	GPVG_CHILD_OP_SETUP_SHARED_STATE = 0x01,
++	GPVG_CHILD_OP_ONLINE_ACK = 0x02,
++	GPVG_CHILD_OP_CURSOR_GLYPH = 0x04,
++	GPVG_CHILD_OP_CURSOR_SHOW = 0x05,
++	GPVG_CHILD_OP_PRESENT_X86 = 0x06,
++	GPVG_CHILD_OP_PRESENT_GAMMA_X86 = 0x07,
++	GPVG_CHILD_OP_DISPLAY_SWAP = 0x08,
++	GPVG_CHILD_OP_DELETE_TASK = 0x20,
++	GPVG_CHILD_OP_UNMAP_MEMORY = 0x22,
++	GPVG_CHILD_OP_DELETE_OBJECT = 0x25,
++	GPVG_CHILD_OP_PRESENT_FRAME = 0x28,
++	GPVG_CHILD_OP_SET_OBJECT_LIST = 0x33,
++	GPVG_CHILD_OP_INVALIDATE_RESOURCES = 0x34,
++	GPVG_CHILD_OP_SYNCHRONIZE_RESOURCES = 0x35,
++	GPVG_CHILD_OP_DELETE_IOSURFACE_BACKING2 = 0x36,
++	GPVG_CHILD_OP_EXEC_INDIRECT2 = 0x37,
++	GPVG_CHILD_OP_DEFINE_TASK2 = 0x38,
++	GPVG_CHILD_OP_MAP_MEMORY2 = 0x39,
++	GPVG_CHILD_OP_GET_COMPUTE_INFO = 0x3B,
++	GPVG_CHILD_OP_REPLACE_PHYSICAL = 0x3C, /* open item, see .md - accept, don't guess */
++};
++
++/* ---------------------------------------------------------------------
++ * DEVICE_INFO_CAPS - the capability table a DEVICE_INFO_* root request
++ * expects back. Deliberately EMPTY here: the real key/value contents are
++ * empirical facts specific to a real device+driver negotiation, not
++ * something derivable from the framing/opcode facts above. Populate this
++ * from OUR OWN observation once Phase A.2 can log what the guest actually
++ * requests and what shape of reply keeps it from stalling - do not guess
++ * plausible-looking values into a real interop table. See gb_pvg_proto.md.
++ * ------------------------------------------------------------------- */
++struct gpvg_device_info_entry {
++	gpvg_u32 key;
++	gpvg_u64 value;
++};
++#define GPVG_DEVICE_INFO_MAX_ENTRIES 48u /* headroom over the ~38 observed by prior art; not yet populated */
++
++/* ---------------------------------------------------------------------
++ * Shared-state page - one page the device writes and the guest polls
++ * read-only after checking its own enable mask, mirroring the pattern
++ * gb_vgpu_proto.h's fence page already uses in this repo for a different
++ * protocol. Offsets are relative to the shared-state page's own base
++ * (guest PFN supplied via a not-yet-finalized SETUP_SHARED_STATE payload
++ * field - see gb_pvg_proto.md).
++ * ------------------------------------------------------------------- */
++#define GPVG_SHARED_STATE_PENDING_OFFSET  0x100u /* RW  u32, device-written, guest read-clears */
++#define GPVG_SHARED_STATE_ENABLE_OFFSET   0x104u /* RO  u32, guest-written enable mask */
++
++#define GPVG_PENDING_VBL              (1u << 0)
++#define GPVG_PENDING_PRESENT_COMPLETE (1u << 1)
++#define GPVG_PENDING_ONLINE           (1u << 2)
++
++enum gpvg_error {
++	GPVG_ERR_NONE             = 0,
++	GPVG_ERR_BAD_OPCODE       = 1,
++	GPVG_ERR_BAD_SIZE         = 2,
++	GPVG_ERR_UNKNOWN_RESOURCE = 3,
++	GPVG_ERR_DECLINED         = 4, /* recognized opcode, payload not decoded - see enum comment above */
++	GPVG_ERR_BAD_STATE        = 5,
++};
++
++#endif /* GB_PVG_PROTO_H */

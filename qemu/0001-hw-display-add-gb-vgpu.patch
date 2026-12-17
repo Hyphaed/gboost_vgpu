@@ -1,0 +1,787 @@
+From: Ferran Duarri
+Subject: [PATCH] hw/display: add GB-VGPU (GreenBoost Virtual GPU) device
+
+Phase 1: registers gb-vgpu as a PCI display device with BAR0 (4 KiB MMIO
+register window) and BAR2 (2 MiB RAM-backed window). With `socket=<path>`
+set, realize() connects to a running greenboost-vgpud and performs the
+existing Phase 0 handshake (backend/ipc_handshake.h): BAR2 becomes the
+backend's real memfd via memory_region_init_ram_from_fd() instead of
+QEMU-owned RAM, and doorbell writes forward to the backend's doorbell
+eventfd. Without socket=, falls back to plain QEMU-owned BAR2 RAM and a
+self-contained IRQ stub, so `-device gb-vgpu` alone still probes correctly
+for monitor-only checks.
+
+Register offsets, BAR2 layout, and the handshake struct now come from
+protocol/gb_vgpu_proto.h and backend/ipc_handshake.h in the greenboost_vgpu
+repo, installed by this patch into include/hw/display/ and #included from
+gb-vgpu.c - no hand-duplicated constants (the previous version of this
+patch duplicated both with a "keep in sync" comment; this closes that gap
+before it drifts, see gb_vgpu_proto.md's PCI-identity section).
+
+Verified via the QEMU monitor's `info pci` (no guest boot needed - PCI
+devices realize at machine-init time, independent of CPU execution state):
+  Bus 0, device 1, function 0:
+    Display controller: PCI device 1b36:0001
+      BAR0: 32 bit memory (not mapped)
+      BAR2: 64 bit prefetchable memory (not mapped)
+matching protocol/gb_vgpu_proto.h's GBV_PCI_VENDOR_ID/GBV_PCI_DEVICE_ID.
+Also verified under a real Linux kernel's PCI probe (gparted-live), which
+assigned real BAR addresses - see qemu/README.md.
+
+Base tree: qemu_10.2.1+ds-1ubuntu3.1 (apt-get source qemu on Ubuntu
+resolute). Dry-run verified clean apply against a freshly re-extracted
+copy of that exact source package. Apply from the top of that tree with:
+  patch -p1 < 0001-hw-display-add-gb-vgpu.patch
+See qemu/README.md for the full build/test recipe, including two build-
+environment workarounds this base tree needs (a missing firmware blob,
+a missing linked library) that are host-setup artifacts, not part of
+this patch.
+---
+--- a/hw/display/Kconfig	2026-02-13 05:45:56.000000000 +0100
++++ b/hw/display/Kconfig	2026-07-31 01:13:27.910589312 +0200
+@@ -149,3 +149,8 @@
+     bool
+     depends on MAC_PVG && PCI
+     default y if PCI_DEVICES
++
++config GB_VGPU
++    bool
++    default y if PCI_DEVICES && PC_PCI
++    depends on PCI && MSI_NONBROKEN
+--- a/hw/display/meson.build	2026-02-13 05:45:56.000000000 +0100
++++ b/hw/display/meson.build	2026-07-31 01:13:27.922794333 +0200
+@@ -142,6 +142,7 @@
+   endif
+ endif
+ 
++system_ss.add(when: 'CONFIG_GB_VGPU', if_true: files('gb-vgpu.c'))
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ 
+ modules += { 'hw-display': hw_display_modules }
+--- a/hw/display/gb-vgpu.c	1970-01-01 01:00:00.000000000 +0100
++++ b/hw/display/gb-vgpu.c	2026-07-31 01:14:37.286776901 +0200
+@@ -0,0 +1,386 @@
++/*
++ * GB-VGPU - GreenBoost Virtual GPU PCI device (Phase 1)
++ *
++ * Copyright (c) 2026 Ferran Duarri
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ *
++ * ---------------------------------------------------------------------
++ * Scope of this file (see protocol/gb_pvg_proto.md,
++ * Phase 1 "QEMU device + Linux-guest validation"):
++ *
++ * BAR0 exposes exactly the registers protocol/gb_vgpu_proto.h documents
++ * (device id, protocol version, BAR2 size, two doorbells, IRQ
++ * enable/status). With `socket=<path>` set, realize() connects to a
++ * running greenboost-vgpud and performs Phase 0's existing handshake
++ * (backend/ipc_handshake.h, unchanged - the backend doesn't care whether
++ * its client is tools/gbvgpu-triangle.c or this device): BAR2 becomes the
++ * backend's real memfd via memory_region_init_ram_from_fd() instead of
++ * QEMU-owned RAM, and doorbell register writes forward to the backend's
++ * doorbell eventfd instead of raising the IRQ locally.
++ *
++ * Two things deliberately NOT done here, both noted at their point of
++ * use below: the "ram_fd" the handshake also hands over (Phase 0's
++ * guest-RAM-mem-table stand-in) is received and closed, unused - UPLOAD
++ * will correctly reject with GBV_ERR_UNKNOWN_RESOURCE/BAD_SIZE in
++ * QEMU-attached mode until real guest-RAM-as-memfd wiring lands (see
++ * gb_vgpu_proto.md's Protocol section on memory_backend-memfd). And
++ * backend->guest completion is NOT yet interrupt-driven - the guest
++ * polls the fence page in BAR2 directly, same as
++ * tools/gbvgpu-triangle.c does; GBV_REG_IRQ_ENABLE/STATUS stay live for
++ * the no-backend (standalone/monitor-probe) fallback path only.
++ *
++ * Uses plain blocking POSIX socket()/connect()/recvmsg() rather than
++ * QEMU's chardev+QIOChannel abstraction (the pattern hw/misc/ivshmem-pci.c
++ * uses for an almost identical shared-memory-over-socket setup) because
++ * chardev connections are async - the handshake's fds wouldn't be
++ * available until after realize() returns, and PCI BAR registration
++ * needs to happen during realize(). A blocking connect is fine here: the
++ * backend is expected to already be running and listening before QEMU
++ * starts (see qemu/README.md's test recipe).
++ *
++ * Register offsets/BAR2 layout constants and the handshake struct come from
++ * protocol/gb_vgpu_proto.h and backend/ipc_handshake.h in the greenboost_vgpu
++ * repo, installed into this tree's include/hw/display/ by the same patch
++ * that adds this file (see qemu/README.md) - no hand-duplicated copies here.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/units.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/msi.h"
++#include "hw/qdev-properties.h"
++#include "qom/object.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/display/gb_vgpu_proto.h"
++#include "hw/display/gbv_ipc_handshake.h"
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#define TYPE_GB_VGPU "gb-vgpu"
++typedef struct GBVgpuState GBVgpuState;
++DECLARE_INSTANCE_CHECKER(GBVgpuState, GB_VGPU, TYPE_GB_VGPU)
++
++struct GBVgpuState {
++    PCIDevice pdev;
++    MemoryRegion bar0;
++    MemoryRegion bar2;
++
++    uint32_t irq_enable;
++    uint32_t irq_status;
++
++    char *socket_path;   /* QOM property; NULL = standalone fallback, no backend */
++    int backend_sock_fd;     /* -1 if not connected; kept open for the device's
++                              * lifetime - see gbv_connect_backend()'s comment
++                              * on why closing it early is wrong, not just
++                              * unnecessary */
++    int backend_doorbell_fd; /* -1 if not connected */
++};
++
++static bool gbv_msi_enabled(GBVgpuState *s)
++{
++    return msi_enabled(&s->pdev);
++}
++
++static void gbv_update_irq(GBVgpuState *s)
++{
++    bool level = (s->irq_enable & s->irq_status) != 0;
++
++    if (gbv_msi_enabled(s)) {
++        if (level) {
++            msi_notify(&s->pdev, 0);
++        }
++    } else {
++        pci_set_irq(&s->pdev, level);
++    }
++}
++
++/*
++ * With a backend attached, forward the doorbell exactly like
++ * tools/gbvgpu-triangle.c does (a plain eventfd write) and let the guest
++ * poll BAR2's fence page for completion - no IRQ involved yet, see file
++ * header. Without one (standalone/monitor-probe fallback), fall back to
++ * the original stub: just set GBV_IRQ_STATUS_FENCE so the register/IRQ
++ * contract is still exercisable without a running backend.
++ */
++static void gbv_doorbell_write(GBVgpuState *s)
++{
++    if (s->backend_doorbell_fd >= 0) {
++        uint64_t one = 1;
++        if (write(s->backend_doorbell_fd, &one, sizeof(one)) != (ssize_t)sizeof(one)) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "gb-vgpu: doorbell forward to backend failed: %s\n",
++                          strerror(errno));
++        }
++        return;
++    }
++    s->irq_status |= GBV_IRQ_STATUS_FENCE;
++    gbv_update_irq(s);
++}
++
++static uint64_t gbv_bar0_read(void *opaque, hwaddr addr, unsigned size)
++{
++    GBVgpuState *s = opaque;
++
++    if (size != 4) {
++        return 0;
++    }
++
++    switch (addr) {
++    case GBV_REG_DEVICE_ID:
++        return GBV_PCI_DEVICE_ID;
++    case GBV_REG_PROTO_VERSION:
++        return GBV_PROTO_VERSION;
++    case GBV_REG_BAR2_SIZE:
++        return GBV_BAR2_TOTAL_BYTES;
++    case GBV_REG_IRQ_ENABLE:
++        return s->irq_enable;
++    case GBV_REG_IRQ_STATUS:
++        return s->irq_status;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "gb-vgpu: BAR0 read from unknown offset 0x%"PRIx64"\n", addr);
++        return 0;
++    }
++}
++
++static void gbv_bar0_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    GBVgpuState *s = opaque;
++
++    if (size != 4) {
++        return;
++    }
++
++    switch (addr) {
++    case GBV_REG_DOORBELL_CMD:
++    case GBV_REG_DOORBELL_CTRL:
++        gbv_doorbell_write(s);
++        break;
++    case GBV_REG_IRQ_ENABLE:
++        s->irq_enable = val;
++        gbv_update_irq(s);
++        break;
++    case GBV_REG_IRQ_STATUS:
++        /* RW1C: writing 1 to a bit clears it. */
++        s->irq_status &= ~val;
++        gbv_update_irq(s);
++        break;
++    case GBV_REG_DEVICE_ID:
++    case GBV_REG_PROTO_VERSION:
++    case GBV_REG_BAR2_SIZE:
++        /* read-only */
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "gb-vgpu: BAR0 write to unknown offset 0x%"PRIx64"\n", addr);
++        break;
++    }
++}
++
++static const MemoryRegionOps gbv_bar0_ops = {
++    .read = gbv_bar0_read,
++    .write = gbv_bar0_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++/*
++ * Connects to a running greenboost-vgpud and performs Phase 0's existing
++ * handshake unchanged: recv one struct gbv_handshake plus 3 fds
++ * (bar2_fd, ram_fd, doorbell_fd) via SCM_RIGHTS. On success, fills in
++ * *sock_fd_out/bar2_fd_out/doorbell_fd_out and returns true; ram_fd is
++ * closed here (unused - see file header). *sock_fd_out must be kept open
++ * for the device's lifetime, NOT closed once the fds are extracted: the
++ * backend's own accept loop (backend/main.c) treats this socket closing
++ * as "client disconnected" and exits its serve loop right then, the same
++ * way it already does when tools/gbvgpu-triangle.c's process exits at the
++ * end of a conformance run. An earlier version of this function closed
++ * the socket right after the handshake (nothing else is exchanged over
++ * it, so it looked safe) and that made the backend exit within
++ * milliseconds of every attach, before the device ever got to use the
++ * bar2/doorbell fds it had just received - found by checking the
++ * backend's own log after a real end-to-end test, not by inspection.
++ */
++static bool gbv_connect_backend(const char *path, int *sock_fd_out, int *bar2_fd_out,
++                                 int *doorbell_fd_out, Error **errp)
++{
++    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0) {
++        error_setg_errno(errp, errno, "gb-vgpu: socket() failed");
++        return false;
++    }
++
++    struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
++        error_setg_errno(errp, errno, "gb-vgpu: connect(%s) failed - is "
++                          "greenboost-vgpud running and listening there?", path);
++        close(fd);
++        return false;
++    }
++
++    struct gbv_handshake hs;
++    char cmsgbuf[CMSG_SPACE(3 * sizeof(int))];
++    struct iovec iov = { &hs, sizeof(hs) };
++    struct msghdr msg;
++    memset(&msg, 0, sizeof(msg));
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = cmsgbuf;
++    msg.msg_controllen = sizeof(cmsgbuf);
++
++    if (recvmsg(fd, &msg, 0) <= 0) {
++        error_setg_errno(errp, errno, "gb-vgpu: handshake recvmsg failed");
++        close(fd);
++        return false;
++    }
++    if (hs.magic != GBV_HANDSHAKE_MAGIC || hs.proto_version != GBV_PROTO_VERSION) {
++        error_setg(errp, "gb-vgpu: handshake magic/version mismatch "
++                   "(got magic=0x%x version=%u)", hs.magic, hs.proto_version);
++        close(fd);
++        return false;
++    }
++    if (hs.bar2_bytes != GBV_BAR2_TOTAL_BYTES) {
++        error_setg(errp, "gb-vgpu: backend's BAR2 size (%"PRIu64") doesn't "
++                   "match this device's (%u) - rebuild both from the same "
++                   "protocol/gb_vgpu_proto.h", hs.bar2_bytes, GBV_BAR2_TOTAL_BYTES);
++        close(fd);
++        return false;
++    }
++    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++    if (!cmsg || cmsg->cmsg_len != CMSG_LEN(3 * sizeof(int))) {
++        error_setg(errp, "gb-vgpu: expected 3 fds from backend handshake");
++        close(fd);
++        return false;
++    }
++    int *fds = (int *)CMSG_DATA(cmsg);
++    *bar2_fd_out = fds[0];
++    close(fds[1]); /* ram_fd - unused, see file header */
++    *doorbell_fd_out = fds[2];
++    *sock_fd_out = fd; /* kept open - see this function's comment */
++    return true;
++}
++
++static void pci_gbv_realize(PCIDevice *pdev, Error **errp)
++{
++    GBVgpuState *s = GB_VGPU(pdev);
++    uint8_t *pci_conf = pdev->config;
++    int bar2_fd = -1;
++
++    s->backend_sock_fd = -1;
++    s->backend_doorbell_fd = -1;
++
++    pci_config_set_interrupt_pin(pci_conf, 1);
++
++    if (msi_init(pdev, 0, 1, true, false, errp)) {
++        return;
++    }
++
++    memory_region_init_io(&s->bar0, OBJECT(s), &gbv_bar0_ops, s,
++                           "gbv-bar0", GBV_BAR0_SIZE);
++    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar0);
++
++    if (s->socket_path) {
++        if (!gbv_connect_backend(s->socket_path, &s->backend_sock_fd, &bar2_fd,
++                                  &s->backend_doorbell_fd, errp)) {
++            return;
++        }
++        /* memory_region_init_ram_from_fd() takes ownership of bar2_fd - do
++         * not close it (matches hw/misc/ivshmem-pci.c's process_msg_shmem,
++         * the closest existing precedent for this exact shape of device). */
++        if (!memory_region_init_ram_from_fd(&s->bar2, OBJECT(s), "gbv-bar2",
++                                             GBV_BAR2_TOTAL_BYTES, RAM_SHARED,
++                                             bar2_fd, 0, errp)) {
++            return;
++        }
++    } else {
++        /*
++         * Standalone fallback (no socket= given): plain QEMU-owned RAM, so
++         * `-device gb-vgpu` with no backend still probes correctly for
++         * quick monitor-only checks (see qemu/README.md's `info pci`
++         * milestone) without requiring greenboost-vgpud to be running.
++         */
++        memory_region_init_ram(&s->bar2, OBJECT(s), "gbv-bar2",
++                                GBV_BAR2_TOTAL_BYTES, errp);
++        if (*errp) {
++            return;
++        }
++    }
++    pci_register_bar(pdev, 2,
++                      PCI_BASE_ADDRESS_SPACE_MEMORY |
++                      PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                      PCI_BASE_ADDRESS_MEM_PREFETCH,
++                      &s->bar2);
++}
++
++static void pci_gbv_uninit(PCIDevice *pdev)
++{
++    GBVgpuState *s = GB_VGPU(pdev);
++
++    if (s->backend_doorbell_fd >= 0) {
++        close(s->backend_doorbell_fd);
++    }
++    if (s->backend_sock_fd >= 0) {
++        close(s->backend_sock_fd);
++    }
++    msi_uninit(pdev);
++}
++
++static const Property gbv_properties[] = {
++    DEFINE_PROP_STRING("socket", GBVgpuState, socket_path),
++};
++
++static void gbv_class_init(ObjectClass *class, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(class);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(class);
++
++    k->realize = pci_gbv_realize;
++    k->exit = pci_gbv_uninit;
++    k->vendor_id = GBV_PCI_VENDOR_ID;
++    k->device_id = GBV_PCI_DEVICE_ID;
++    k->revision = 0x00;
++    k->class_id = PCI_CLASS_DISPLAY_OTHER;
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    dc->desc = "GreenBoost Virtual GPU";
++    device_class_set_props(dc, gbv_properties);
++}
++
++static const TypeInfo gbv_types[] = {
++    {
++        .name          = TYPE_GB_VGPU,
++        .parent        = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(GBVgpuState),
++        .class_init    = gbv_class_init,
++        .interfaces    = (const InterfaceInfo[]) {
++            { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++            { },
++        },
++    }
++};
++
++DEFINE_TYPES(gbv_types)
+--- a/include/hw/display/gb_vgpu_proto.h	1970-01-01 01:00:00.000000000 +0100
++++ b/include/hw/display/gb_vgpu_proto.h	2026-07-31 01:16:35.464928962 +0200
+@@ -0,0 +1,301 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ * Copyright (C) 2026 Ferran Duarri. GPL v2 or later - see LICENSE for the full text.
++ * GB-VGPU v0 - shared wire protocol (QEMU device / host backend / guest driver)
++ *
++ * This header has THREE independent consumers that are never rebuilt
++ * together: the guest kext (Apple-signed, x86 Tahoe), the QEMU device patch
++ * (C, hw/display), and greenboost-vgpud (C, host userspace). It must stay
++ * plain C89-ish struct/enum definitions with explicit fixed-width types and
++ * explicit padding - no compiler-dependent layout, no pointers in on-wire
++ * structs (offsets only). GBV_PROTO_VERSION bumps on any layout change;
++ * never change a shipped opcode's struct in place - add a new opcode.
++ *
++ * Author  : Ferran Duarri
++ * License : GPL v2 or later - see LICENSE
++ */
++#ifndef GB_VGPU_PROTO_H
++#define GB_VGPU_PROTO_H
++
++#ifdef __KERNEL__
++# include <linux/types.h>
++  typedef __u64 gbv_u64;
++  typedef __u32 gbv_u32;
++  typedef __u16 gbv_u16;
++  typedef __u8  gbv_u8;
++#else
++# include <stdint.h>
++  typedef uint64_t gbv_u64;
++  typedef uint32_t gbv_u32;
++  typedef uint16_t gbv_u16;
++  typedef uint8_t  gbv_u8;
++#endif
++
++#define GBV_PROTO_VERSION 0u
++
++/* ---------------------------------------------------------------------
++ * PCI identity (see protocol/gb_vgpu_proto.md for the rationale)
++ * ------------------------------------------------------------------- */
++#define GBV_PCI_VENDOR_ID   0x1B36u   /* Red Hat / QEMU virtual devices pool */
++#define GBV_PCI_DEVICE_ID   0x0001u   /* placeholder - allocate a real id before Phase 1 */
++#define GBV_PCI_SUBSYS_NAME "GreenBoost Virtual GPU"
++
++/* BAR0: MMIO register window (doorbell + config), 4 KiB.
++ * BAR2: shared memory window (rings + fence page), backend-sized, memfd-backed. */
++#define GBV_BAR0_SIZE            0x1000u
++#define GBV_REG_DEVICE_ID        0x00u  /* RO  u32 - GBV_PCI_DEVICE_ID          */
++#define GBV_REG_PROTO_VERSION    0x04u  /* RO  u32 - GBV_PROTO_VERSION          */
++#define GBV_REG_BAR2_SIZE        0x08u  /* RO  u32 - bytes, valid after attach  */
++#define GBV_REG_DOORBELL_CMD     0x10u  /* WO  u32 - write triggers command ring */
++#define GBV_REG_DOORBELL_CTRL    0x14u  /* WO  u32 - write triggers control ring */
++#define GBV_REG_IRQ_ENABLE       0x20u  /* RW  u32 - bit0: fence MSI-X armed    */
++#define GBV_REG_IRQ_STATUS       0x24u  /* RW1C u32 - bit0: fence advanced      */
++#define GBV_IRQ_STATUS_FENCE     0x1u   /* bit0 of GBV_REG_IRQ_{ENABLE,STATUS}  */
++
++/* ---------------------------------------------------------------------
++ * Shared memory layout (BAR2)
++ *
++ *   offset 0                         : struct gbv_ring_hdr  (command ring)
++ *   offset ring_hdr.ring_bytes        : command ring slots (gbv_cmd[])
++ *   offset ...                        : struct gbv_ring_hdr  (control ring)
++ *   offset ...                        : control ring slots (gbv_cmd[])
++ *   offset ...  (page aligned)        : struct gbv_fence_page
++ *
++ * Sizes below are v0 fixed constants, not negotiated at attach - both the
++ * command and control ring total size (header + slot area) are baked in
++ * here so the backend and the (Phase 0 stand-in for a) guest agree on
++ * offsets without a discovery handshake. A real BAR0/BAR2 device would
++ * expose these via GBV_REG_BAR2_SIZE instead; revisit before Phase 1.
++ * ------------------------------------------------------------------- */
++#define GBV_BAR2_CMD_RING_BYTES   (1u * 1024u * 1024u)  /* 1 MiB, incl. gbv_ring_hdr */
++#define GBV_BAR2_CTRL_RING_BYTES  (64u * 1024u)         /* 64 KiB, incl. gbv_ring_hdr */
++#define GBV_BAR2_CMD_RING_OFFSET  0u
++#define GBV_BAR2_CTRL_RING_OFFSET (GBV_BAR2_CMD_RING_OFFSET + GBV_BAR2_CMD_RING_BYTES)
++/* Fence page sits right after the control ring, rounded up to a 4K page so
++ * it never shares a page with ring memory the producer is actively writing. */
++#define GBV_BAR2_FENCE_PAGE_OFFSET \
++	(((GBV_BAR2_CTRL_RING_OFFSET + GBV_BAR2_CTRL_RING_BYTES) + 0xFFFu) & ~0xFFFu)
++/* PCI BARs must be power-of-2 sized (hardware address decoding is a simple
++ * mask, not a comparator) - QEMU's pci_register_bar() asserts this. Rings +
++ * fence page only add up to ~1.07 MiB; round the BAR itself up to a clean
++ * 2 MiB window rather than computing "next power of 2" at the preprocessor
++ * level. The ~1 MiB gap between GBV_BAR2_FENCE_PAGE_OFFSET+4K and here is
++ * unmapped-but-reserved headroom for growing ring sizes later without
++ * another BAR-size change (and thus another guest-driver compatibility
++ * bump) - found the hard way when qemu/hw/display/gb-vgpu.c's first real
++ * boot test hit `Assertion is_power_of_2(size) failed`. */
++#define GBV_BAR2_TOTAL_BYTES (2u * 1024u * 1024u)
++
++/* Compile-time guards, portable pre-C11: a negative array size is a hard
++ * compile error everywhere this header is used (kernel, userspace, QEMU). */
++typedef char gbv_bar2_fits_check[(GBV_BAR2_FENCE_PAGE_OFFSET + 0x1000u <= GBV_BAR2_TOTAL_BYTES) ? 1 : -1];
++typedef char gbv_bar2_pow2_check[((GBV_BAR2_TOTAL_BYTES & (GBV_BAR2_TOTAL_BYTES - 1)) == 0) ? 1 : -1];
++
++#define GBV_RING_MAGIC 0x31475642u /* "BVG1" little-endian */
++
++/* Single-producer (guest) / single-consumer (backend) ring header.
++ * head/tail are byte offsets into the slot area, wrapping at ring_bytes.
++ * Guest writes head after publishing a command; backend writes tail after
++ * consuming it. Both fields are written with a release store and read with
++ * an acquire load on the guest side (kext) - x86 total-store-order makes
++ * this a plain volatile access; still call it out so a future ARM guest
++ * port doesn't skip the barrier. */
++struct gbv_ring_hdr {
++	gbv_u32 magic;       /* GBV_RING_MAGIC, checked by backend on attach */
++	gbv_u32 ring_bytes;  /* size of the slot area following this header  */
++	gbv_u32 head;        /* producer-owned: next write offset            */
++	gbv_u32 tail;        /* consumer-owned: next read offset             */
++	gbv_u32 dropped;     /* backend increments on ring-full drop (debug) */
++	gbv_u32 _pad[3];
++};
++
++/* ---------------------------------------------------------------------
++ * Command opcodes (v0). Keep this list closed until Phase 2 ships -
++ * every addition is a protocol version bump.
++ * ------------------------------------------------------------------- */
++enum gbv_opcode {
++	GBV_OP_DEVICE_CAPS   = 1,  /* -> gbv_cmd_device_caps   (control ring) */
++	GBV_OP_CREATE_BUFFER = 2,  /* -> gbv_cmd_create_buffer                */
++	GBV_OP_CREATE_IMAGE  = 3,  /* -> gbv_cmd_create_image                 */
++	GBV_OP_UPLOAD        = 4,  /* -> gbv_cmd_upload                       */
++	GBV_OP_DESTROY       = 5,  /* -> gbv_cmd_destroy                      */
++	GBV_OP_CREATE_SHADER = 6,  /* -> gbv_cmd_create_shader (SPIR-V blob)  */
++	GBV_OP_CREATE_PIPELINE = 7,/* -> gbv_cmd_create_pipeline              */
++	GBV_OP_BEGIN_PASS    = 8,  /* -> gbv_cmd_begin_pass                   */
++	GBV_OP_END_PASS      = 9,  /* (no payload)                            */
++	GBV_OP_DRAW          = 10, /* -> gbv_cmd_draw                         */
++	GBV_OP_DISPATCH      = 11, /* -> gbv_cmd_dispatch                     */
++	GBV_OP_BLIT          = 12, /* -> gbv_cmd_blit                         */
++	GBV_OP_PRESENT       = 13, /* -> gbv_cmd_present                      */
++	GBV_OP_FENCE_WAIT    = 14, /* -> gbv_cmd_fence_wait (control ring)    */
++};
++
++/* Fixed-size envelope for every ring slot. `payload` is a flexible tail
++ * within the slot area, `size` bytes long, laid out as the opcode's
++ * gbv_cmd_* struct. Slots are packed back-to-back in the ring; a command
++ * that would cross the ring wrap boundary is padded with a GBV_OP_* == 0
++ * (no-op) slot first, so the backend never has to split a read. */
++struct gbv_cmd_header {
++	gbv_u32 opcode;      /* enum gbv_opcode                       */
++	gbv_u32 size;        /* bytes of payload following this header */
++	gbv_u64 resource_id; /* target/created resource handle          */
++	gbv_u64 fence;       /* value written to the fence page on completion,
++			      * 0 = fire-and-forget (no fence signal)   */
++};
++
++struct gbv_cmd_create_buffer {
++	gbv_u64 size_bytes;
++	gbv_u32 usage_flags; /* vertex/index/uniform/storage, see .md      */
++	gbv_u32 _pad;
++};
++
++struct gbv_cmd_create_image {
++	gbv_u32 width, height, depth;
++	gbv_u32 format;      /* VkFormat-compatible enum, see .md          */
++	gbv_u32 usage_flags;
++	gbv_u32 mip_levels;
++};
++
++/* UPLOAD payload is a list of (guest_phys_offset, dst_offset, length)
++ * ranges immediately following this struct; guest_phys_offset indexes into
++ * the mem-table the backend received at attach (zero-copy from guest RAM). */
++struct gbv_cmd_upload {
++	gbv_u32 range_count;
++	gbv_u32 _pad;
++};
++
++struct gbv_cmd_upload_range {
++	gbv_u64 guest_phys_offset;
++	gbv_u64 dst_offset;
++	gbv_u64 length;
++};
++
++struct gbv_cmd_destroy {
++	gbv_u8 _reserved; /* resource_id in the common header suffices */
++};
++
++/* Payload is the raw SPIR-V module, `spirv_bytes` long, following this hdr. */
++struct gbv_cmd_create_shader {
++	gbv_u32 spirv_bytes;
++	gbv_u32 stage; /* VkShaderStageFlagBits-compatible bit */
++};
++
++struct gbv_cmd_create_pipeline {
++	gbv_u64 vertex_shader_id;
++	gbv_u64 fragment_shader_id; /* 0 for compute pipelines */
++	gbv_u64 compute_shader_id;  /* 0 for graphics pipelines */
++	/* vertex layout / blend / depth-stencil state: fixed small struct,
++	 * defined in the .md once Phase 0's triangle needs more than the
++	 * hardcoded default state. */
++};
++
++struct gbv_cmd_begin_pass {
++	gbv_u64 color_target_id;
++	gbv_u64 depth_target_id; /* 0 = no depth attachment */
++	float   clear_color[4];
++};
++
++struct gbv_cmd_draw {
++	gbv_u64 pipeline_id;
++	gbv_u32 vertex_count;
++	gbv_u32 instance_count;
++	gbv_u32 first_vertex;
++	gbv_u32 first_instance;
++};
++
++struct gbv_cmd_dispatch {
++	gbv_u64 pipeline_id;
++	gbv_u32 group_count_x, group_count_y, group_count_z;
++	gbv_u32 _pad;
++};
++
++struct gbv_cmd_blit {
++	gbv_u64 src_id, dst_id;
++	gbv_u32 src_rect[4]; /* x, y, w, h */
++	gbv_u32 dst_rect[4];
++};
++
++struct gbv_cmd_present {
++	gbv_u64 image_id;
++	gbv_u32 dirty_rect_count; /* 0 = whole image; followed by that many
++				   * gbv_rect entries for partial present   */
++};
++
++struct gbv_rect { gbv_u32 x, y, w, h; };
++
++struct gbv_cmd_device_caps {
++	gbv_u8 _reserved;
++};
++
++/* Response for GBV_OP_DEVICE_CAPS, written by the backend into the control
++ * ring's *next* slot (control ring is bidirectional in v0: guest requests,
++ * backend replies in the following slot - see .md ordering rule). */
++struct gbv_caps_reply {
++	gbv_u32 proto_version;
++	gbv_u32 max_texture_dim;
++	gbv_u64 vram_budget_bytes;
++	gbv_u32 supports_dma_buf_scanout;
++	gbv_u32 _pad;
++};
++
++struct gbv_cmd_fence_wait {
++	gbv_u64 fence_value;
++	gbv_u32 timeout_ms; /* 0 = poll, no block */
++	gbv_u32 _pad;
++};
++
++/* Reply to GBV_OP_FENCE_WAIT, written into the control ring's next slot
++ * (same convention as gbv_caps_reply). v0's backend executes each
++ * BEGIN_PASS..PRESENT batch synchronously (see vk_backend.c), so by the
++ * time this reply is generated there is nothing left in flight to actually
++ * block on - `satisfied` is 0 only when the requested fence value hasn't
++ * been submitted at all yet, and the backend does not block waiting for
++ * it (that would stall the other ring's drain in this single-threaded v0
++ * daemon). A real async backend would honor `timeout_ms` here instead. */
++struct gbv_fence_wait_reply {
++	gbv_u64 completed_fence;
++	gbv_u32 satisfied;
++	gbv_u32 _pad;
++};
++
++/* ---------------------------------------------------------------------
++ * Fence page: one cache line, backend-owned, guest polls read-only.
++ * ------------------------------------------------------------------- */
++struct gbv_fence_page {
++	gbv_u64 completed_fence; /* monotonic, backend-incremented            */
++	gbv_u64 last_error_fence;/* fence value of the last failed command, or
++				  * 0; paired with last_error_code below     */
++	gbv_u32 last_error_code; /* enum gbv_error, 0 = none                  */
++	gbv_u32 _pad[9];         /* pad to 64 bytes                           */
++};
++
++enum gbv_error {
++	GBV_ERR_NONE            = 0,
++	GBV_ERR_BAD_OPCODE      = 1,
++	GBV_ERR_BAD_SIZE        = 2,
++	GBV_ERR_UNKNOWN_RESOURCE= 3,
++	GBV_ERR_OOM             = 4,
++	GBV_ERR_BACKEND_FAULT   = 5, /* Vulkan call failed; resource undefined */
++	GBV_ERR_NOT_IMPLEMENTED = 6, /* valid opcode, this backend build doesn't
++				      * handle it yet (v0: DISPATCH, BLIT) -
++				      * distinct from BACKEND_FAULT so a fuzzer
++				      * or client doesn't mistake "unbuilt path"
++				      * for "crash-class bug"                   */
++	GBV_ERR_BAD_STATE       = 7, /* opcode valid, but pass/batch state is
++				      * wrong for it (DRAW with no open pass,
++				      * PRESENT while a pass is still open,
++				      * PRESENT-ing an image never rendered) */
++};
++
++/* Minimal format/usage vocabulary - deliberately not a full VkFormat/
++ * VkBufferUsageFlags mirror (see gb_vgpu_proto.md). Extend additively as
++ * real callers need more; each addition is a new value, not a redefinition,
++ * so it never bumps GBV_PROTO_VERSION. */
++enum gbv_format {
++	GBV_FORMAT_RGBA8_UNORM = 1, /* the only format v0's backend supports */
++};
++
++enum gbv_image_usage {
++	GBV_IMAGE_USAGE_COLOR_TARGET = 1u << 0, /* usable as a BEGIN_PASS color target */
++};
++
++#endif /* GB_VGPU_PROTO_H */
+--- a/include/hw/display/gbv_ipc_handshake.h	1970-01-01 01:00:00.000000000 +0100
++++ b/include/hw/display/gbv_ipc_handshake.h	2026-07-31 01:13:49.059256646 +0200
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ * Copyright (C) 2026 Ferran Duarri. GPL v2 or later - see LICENSE for the full text.
++ * GB-VGPU - Phase 0/1 IPC handshake. NOT part of the wire protocol
++ * (gb_vgpu_proto.h) - this is the "no real PCI attach yet" stand-in used
++ * both by tools/gbvgpu-triangle.c (Phase 0, connects directly to
++ * greenboost-vgpud) and by this QEMU device (Phase 1, connects to
++ * greenboost-vgpud on the device's behalf and hands the received fds to the
++ * guest via BAR2). Canonical source is backend/ipc_handshake.h in the
++ * greenboost_vgpu repo; this is that same file with its #include path
++ * adjusted for QEMU's include layout (see qemu/README.md).
++ *
++ * Transport: a UNIX SOCK_STREAM socket. The backend listens, accepts one
++ * client, and sends exactly one SCM_RIGHTS message containing:
++ *   - struct gbv_handshake as the regular (non-ancillary) message data
++ *   - three fds, in this order: BAR2 memfd, "guest RAM" memfd, doorbell eventfd
++ */
++#ifndef GBV_IPC_HANDSHAKE_H
++#define GBV_IPC_HANDSHAKE_H
++
++#include "hw/display/gb_vgpu_proto.h"
++
++#define GBV_HANDSHAKE_MAGIC 0x48534247u /* "GBSH" little-endian */
++
++struct gbv_handshake {
++	gbv_u32 magic;
++	gbv_u32 proto_version;
++	gbv_u64 bar2_bytes;
++	gbv_u64 ram_bytes;
++};
++
++#endif /* GBV_IPC_HANDSHAKE_H */

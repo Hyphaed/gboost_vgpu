@@ -1,0 +1,43 @@
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out %uv
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 3
+OpDecorate %smp DescriptorSet 0
+OpDecorate %smp Binding 5
+OpDecorate %out Location 0
+OpDecorate %uv Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%v2f = OpTypeVector %float 2
+%v4f = OpTypeVector %float 4
+%v2i = OpTypeVector %int 2
+%img = OpTypeImage %float 2D 0 0 0 1 Unknown
+%simg = OpTypeSampledImage %img
+%pimg = OpTypePointer UniformConstant %img
+%psmp_t = OpTypeSampler
+%psmp = OpTypePointer UniformConstant %psmp_t
+%pout = OpTypePointer Output %v4f
+%pin = OpTypePointer Input %v2f
+%tex = OpVariable %pimg UniformConstant
+%smp = OpVariable %psmp UniformConstant
+%out = OpVariable %pout Output
+%uv = OpVariable %pin Input
+%c1 = OpConstant %int 1
+%c2 = OpConstant %int 2
+%off = OpConstantComposite %v2i %c1 %c2
+%bias = OpConstant %float 0.5
+%main = OpFunction %void None %fn
+%l = OpLabel
+%t = OpLoad %img %tex
+%s = OpLoad %psmp_t %smp
+%si = OpSampledImage %simg %t %s
+%c = OpLoad %v2f %uv
+%r = OpImageSampleImplicitLod %v4f %si %c Bias|ConstOffset %bias %off
+%r2 = OpImageSampleImplicitLod %v4f %si %c ConstOffset %off
+OpStore %out %r2
+OpReturn
+OpFunctionEnd

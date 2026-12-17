@@ -1,0 +1,32 @@
+# Scratch build environment - regenerate with the commands documented in
+# qemu/README.md, not tracked (the QEMU source tree alone is ~40MB fetched,
+# ~200MB unpacked, plus build artifacts).
+qemu-src/
+tmp-guest-iso/
+*.o
+*.gbvlog
+gbvgpu-frames/
+
+# Makefile build outputs
+/greenboost-vgpud
+/gbvgpu-triangle
+/gbvgpu-replay
+/gbpvg-replay
+/gbpvg-replay-asan
+/test_ring
+/fuzz_dispatch
+/fuzz_gbpvg
+/test_pipeline_cache
+/test_res_handles
+/uffd_wp_probe
+/gbpvg-descdump
+/test_decode_long
+/test_dirty
+/test_icb
+
+dmabuf_probe
+
+# Local-only fixtures: guest captures and shaders translated from Apple's
+# Metal compiler output. Never committed.
+/tests/data-local/
+/protocol/traces-local/

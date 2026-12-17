@@ -1,0 +1,28 @@
+; compute shader: read a storage image texel and write it back (the host binds an RGBA8 view of a BGRA8 image)
+               OpCapability Shader
+               OpCapability StorageImageReadWithoutFormat
+               OpCapability StorageImageWriteWithoutFormat
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %img DescriptorSet 0
+               OpDecorate %img Binding 3
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+        %int = OpTypeInt 32 1
+        %v2i = OpTypeVector %int 2
+      %imgty = OpTypeImage %float 2D 0 0 0 2 Unknown
+        %ptr = OpTypePointer UniformConstant %imgty
+        %img = OpVariable %ptr UniformConstant
+         %c0 = OpConstant %int 0
+      %coord = OpConstantComposite %v2i %c0 %c0
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+          %i = OpLoad %imgty %img
+         %px = OpImageRead %v4 %i %coord
+         %i2 = OpLoad %imgty %img
+               OpImageWrite %i2 %coord %px
+               OpReturn
+               OpFunctionEnd
